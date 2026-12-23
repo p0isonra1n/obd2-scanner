@@ -566,7 +566,7 @@ private fun WifiConnectPanel(
     onConnect: () -> Unit
 ) {
     Text(
-        text = "Connect your phone to the adapter's Wi-Fi AP (e.g., WiFi_OBDII, ScanMyTesla, or CANserver), then tap Auto-Detect or Connect.",
+        text = "Connect your phone to the adapter's Wi-Fi AP (e.g., S3XY_OBD, WiFi_OBDII, or CANserver), then tap Auto-Detect or Connect. Port 1338 uses Panda WiFi UDP.",
         style = MaterialTheme.typography.bodySmall,
         color = ObdColors.TextSecondary
     )
@@ -597,19 +597,14 @@ private fun WifiConnectPanel(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         FilterChip(
+            selected = host == "192.168.4.1" && port == "1338",
+            onClick = { onHostChange("192.168.4.1"); onPortChange("1338") },
+            label = { Text("S3XY / Panda WiFi (192.168.4.1:1338)") }
+        )
+        FilterChip(
             selected = host == "192.168.0.10" && port == "35000",
             onClick = { onHostChange("192.168.0.10"); onPortChange("35000") },
             label = { Text("ELM327 / OBDLink (:35000)") }
-        )
-        FilterChip(
-            selected = host == "192.168.4.1" && port == "35000",
-            onClick = { onHostChange("192.168.4.1"); onPortChange("35000") },
-            label = { Text("ScanMyTesla (192.168.4.1:35000)") }
-        )
-        FilterChip(
-            selected = host == "192.168.4.1" && port == "23",
-            onClick = { onHostChange("192.168.4.1"); onPortChange("23") },
-            label = { Text("CANserver (192.168.4.1:23)") }
         )
         FilterChip(
             selected = host == "192.168.0.10" && port == "23",

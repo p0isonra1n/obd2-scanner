@@ -149,10 +149,28 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val host = _uiState.value.wifiHost.trim()
         val port = _uiState.value.wifiPort.toIntOrNull() ?: WifiTcpTransport.DEFAULT_PORT
         if (host.isBlank()) {
-            showBanner("Enter a valid Wi-Fi adapter IP address (e.g. 192.168.0.10 or 192.168.4.1)", isError = true)
+            showBanner("Enter a valid Wi-Fi adapter IP address (e.g. 192.168.4.1 or 192.168.0.10)", isError = true)
             return
         }
-        connectWithTransport(WifiTcpTransport(getApplication(), host, port))
+        if (port == com.obd2scanner.app.transport.PandaWifiUdpTransport.DEFAULT_PORT) {
+            // Auto-select Tesla CAN Bus (Scan My Tesla) protocol for Panda UDP / S3XY_OBD
+            protocolRegistry.findById("tesla_can_broadcast")?.let { teslaProto ->
+                if (_uiState.value.activeProtocol.id != teslaProto.id) {
+                    val firstEcu = teslaProto.ecus.first()
+                    _uiState.value = _uiState.value.copy(
+                        activeProtocol = teslaProto,
+                        activeEcu = firstEcu,
+                        selectedPidIds = defaultPidsFor(firstEcu),
+                        liveSensors = buildInitialSensorMap(firstEcu)
+                    )
+                }
+            }
+            connectWithTransport(
+                com.obd2scanner.app.transport.PandaWifiUdpTransport(getApplication(), host, port)
+            )
+        } else {
+            connectWithTransport(WifiTcpTransport(getApplication(), host, port))
+        }
     }
 
     fun probeWifiAdapter() {

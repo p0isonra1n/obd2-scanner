@@ -23,6 +23,7 @@ import java.net.Socket
 data class WifiProbeResult(
     val foundHost: String? = null,
     val foundPort: Int? = null,
+    val isPandaUdp: Boolean = false,
     val localWifiIp: String? = null,
     val gatewayIp: String? = null,
     val message: String
@@ -121,6 +122,47 @@ class WifiTcpTransport(
                     ?.firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
                     ?.hostAddress
 
+                // 1) Probe Panda WiFi UDP (port 1338) used by S3XY Commander (S3XY_OBD) & CANserver
+                val pandaHosts = LinkedHashSet<String>().apply {
+                    if (!gatewayIp.isNullOrBlank()) add(gatewayIp)
+                    add("192.168.4.1")
+                    add("192.168.0.10")
+                }
+                val hello = "hello".toByteArray(Charsets.US_ASCII)
+                val bye = "bye".toByteArray(Charsets.US_ASCII)
+                for (pHost in pandaHosts) {
+                    val pandaFound = runCatching {
+                        val udp = java.net.DatagramSocket()
+                        try {
+                            wifiNetwork.bindSocket(udp)
+                            udp.soTimeout = 900
+                            val addr = InetAddress.getByName(pHost)
+                            udp.send(java.net.DatagramPacket(hello, hello.size, addr, PandaWifiUdpTransport.DEFAULT_PORT))
+                            val buf = ByteArray(1024)
+                            val resp = java.net.DatagramPacket(buf, buf.size)
+                            udp.receive(resp)
+                            runCatching {
+                                udp.send(java.net.DatagramPacket(bye, bye.size, addr, PandaWifiUdpTransport.DEFAULT_PORT))
+                            }
+                            resp.length >= PandaFrameDecoder.RECORD_SIZE
+                        } finally {
+                            udp.close()
+                        }
+                    }.getOrDefault(false)
+
+                    if (pandaFound) {
+                        return@withContext WifiProbeResult(
+                            foundHost = pHost,
+                            foundPort = PandaWifiUdpTransport.DEFAULT_PORT,
+                            isPandaUdp = true,
+                            localWifiIp = localIp,
+                            gatewayIp = gatewayIp,
+                            message = "Found S3XY / Panda WiFi UDP at $pHost:1338 (Phone IP: ${localIp ?: "?"})"
+                        )
+                    }
+                }
+
+                // 2) Probe ELM327 / OBDLink Wi-Fi TCP ports
                 val candidates = LinkedHashSet<Pair<String, Int>>().apply {
                     if (!gatewayIp.isNullOrBlank()) {
                         add(gatewayIp to 35000)
@@ -147,6 +189,7 @@ class WifiTcpTransport(
                         return@withContext WifiProbeResult(
                             foundHost = candHost,
                             foundPort = candPort,
+                            isPandaUdp = false,
                             localWifiIp = localIp,
                             gatewayIp = gatewayIp,
                             message = "Found Wi-Fi OBD adapter at $candHost:$candPort (Phone IP: ${localIp ?: "?"})"
@@ -159,11 +202,11 @@ class WifiTcpTransport(
                     localWifiIp = localIp,
                     gatewayIp = gatewayIp,
                     message = buildString {
-                        append("No OBD2 TCP port responded on Wi-Fi")
+                        append("No Panda UDP (1338) or ELM327 TCP port responded on Wi-Fi")
                         if (localIp != null) append(" (Phone: $localIp")
                         if (gatewayIp != null) append(", Gateway: $gatewayIp")
                         if (localIp != null) append(")")
-                        append(". Verify the adapter's IP/port or use Bluetooth/BLE if it is a BT adapter.")
+                        append(". If using S3XY_OBD, disable any VPN and verify ScanMyTesla support is ON.")
                     }
                 )
             } finally {
