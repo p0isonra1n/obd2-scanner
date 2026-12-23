@@ -40,8 +40,13 @@ data class PandaCanFrame(
 object PandaFrameDecoder {
     const val RECORD_SIZE = 16
     const val BUS_INTERNAL = 15
+    const val ID_ACK = 0x006
 
-    fun decodeDatagram(buffer: ByteArray, length: Int): List<PandaCanFrame> {
+    fun decodeDatagram(
+        buffer: ByteArray,
+        length: Int,
+        includeInternalAck: Boolean = false
+    ): List<PandaCanFrame> {
         if (length < RECORD_SIZE) return emptyList()
         val count = length / RECORD_SIZE
         val frames = ArrayList<PandaCanFrame>(count)
@@ -59,8 +64,7 @@ object PandaFrameDecoder {
             val dlc = (f2 and 0x0FL).toInt().coerceIn(0, 8)
             val bus = ((f2 ushr 4) and 0x0FL).toInt()
 
-            // Skip internal protocol ACK records (bus 15, id 0x006)
-            if (bus == BUS_INTERNAL) continue
+            if (bus == BUS_INTERNAL && !includeInternalAck) continue
 
             val data = ByteArray(dlc)
             System.arraycopy(buffer, base + 8, data, 0, dlc)
@@ -82,6 +86,21 @@ object PandaFrameDecoder {
         return rec
     }
 
+    /**
+     * Builds a Panda v2 filter subscription packet: `0x0F {0xFF, id_hi, id_lo}*`.
+     */
+    fun buildFilterPacket(canIds: List<Int>): ByteArray {
+        val out = ByteArray(1 + canIds.size * 3)
+        out[0] = 0x0F
+        canIds.forEachIndexed { idx, id ->
+            val off = 1 + idx * 3
+            out[off] = 0xFF.toByte() // any bus
+            out[off + 1] = ((id shr 8) and 0xFF).toByte()
+            out[off + 2] = (id and 0xFF).toByte()
+        }
+        return out
+    }
+
     private fun readLeUInt32(buf: ByteArray, offset: Int): Long =
         (buf[offset].toLong() and 0xFFL) or
             ((buf[offset + 1].toLong() and 0xFFL) shl 8) or
@@ -93,21 +112,41 @@ object PandaFrameDecoder {
  * Panda Wi-Fi UDP transport for Enhance S3XY Commander (`S3XY_OBD`), CANserver, and comma.ai Panda
  * on UDP port 1338 (default `192.168.4.1:1338`).
  *
- * Streams live Tesla CAN frames in the background and exposes them through the standard
- * [ObdTransport] interface (`ATCRA <id>` + `ATMA`) so [TeslaBroadcastProtocol] works seamlessly
- * at high refresh rates without blocking.
+ * Uses Android's `WifiNetworkSpecifier` (when not already on `192.168.4.x`) so Android connects to
+ * `S3XY_OBD` cleanly without dropping the no-internet AP, then speaks the Panda v2 (`ehllo` +
+ * `0x18`/`0x0F` filter subscription) and v1 (`hello`) protocol over UDP port 1338.
  */
 class PandaWifiUdpTransport(
     private val context: Context?,
     val host: String = DEFAULT_HOST,
-    val port: Int = DEFAULT_PORT
+    val port: Int = DEFAULT_PORT,
+    val wifiSsid: String? = DEFAULT_SSID,
+    val wifiPassword: String? = DEFAULT_PASSWORD
 ) : ObdTransport {
 
     companion object {
         const val DEFAULT_HOST = "192.168.4.1"
         const val DEFAULT_PORT = 1338
+        const val DEFAULT_SSID = "S3XY_OBD"
+        const val DEFAULT_PASSWORD = "12345678"
+
+        private val EHLLO_BYTES = "ehllo".toByteArray(Charsets.US_ASCII)
         private val HELLO_BYTES = "hello".toByteArray(Charsets.US_ASCII)
+        private val CLEAR_FILTERS_BYTES = byteArrayOf(0x18)
+        private val STREAM_ALL_BYTES = byteArrayOf(0x0C)
         private val BYE_BYTES = "bye".toByteArray(Charsets.US_ASCII)
+
+        // Core Tesla Model 3/Y/S/X broadcast CAN IDs decoded by TeslaBroadcastProtocol
+        val TESLA_SUBSCRIBED_IDS = listOf(
+            0x132, // HV Battery Voltage & Current
+            0x292, // BMS SOC Status
+            0x352, // BMS Energy Status (Full / Remaining kWh)
+            0x332, // Cell Min/Max Voltage & Temp
+            0x257, // Vehicle Speed
+            0x266, // Rear Inverter Power
+            0x2E5, // Front Inverter Power (AWD)
+            0x3B6  // Odometer
+        )
     }
 
     override val type: TransportType = TransportType.WIFI_TCP
@@ -131,14 +170,27 @@ class PandaWifiUdpTransport(
     override suspend fun connect() = withContext(Dispatchers.IO) {
         _state.value = ConnectionState.Connecting(displayName)
         try {
-            val (wifiNetwork, callback) = WifiTcpTransport.acquireWifiNetwork(context, timeoutMs = 3000L)
+            val expectedSubnet = if (host.startsWith("192.168.4.")) "192.168.4." else null
+            val (wifiNetwork, callback) = WifiTcpTransport.acquireWifiNetwork(
+                context = context,
+                timeoutMs = 3500L,
+                ssid = if (host == DEFAULT_HOST) wifiSsid else null,
+                password = if (host == DEFAULT_HOST) wifiPassword else null,
+                expectedSubnetPrefix = expectedSubnet
+            )
             heldNetworkCallback = callback
+
+            if (context != null && wifiNetwork == null) {
+                throw IOException(
+                    "Could not join $wifiSsid Wi-Fi. Make sure Wi-Fi is ON, 'ScanMyTesla support' is enabled in S3XY Commander, and approve the Android Wi-Fi dialog."
+                )
+            }
 
             val udp = DatagramSocket()
             if (wifiNetwork != null) {
                 wifiNetwork.bindSocket(udp)
             }
-            udp.soTimeout = 700
+            udp.soTimeout = 900
 
             val addr = InetAddress.getByName(host)
             socket = udp
@@ -146,13 +198,23 @@ class PandaWifiUdpTransport(
             latestFrames.clear()
             totalFramesReceived.set(0L)
 
-            // Handshake: send "hello" and verify we receive at least one Panda UDP datagram
+            val filterPacket = PandaFrameDecoder.buildFilterPacket(TESLA_SUBSCRIBED_IDS)
+
+            // Handshake: send Panda v2 ("ehllo" + filter subscribe) and also v1 ("hello") fallback
             val rxBuf = ByteArray(2048)
             val rxPacket = DatagramPacket(rxBuf, rxBuf.size)
             var handshakeOk = false
 
-            for (attempt in 0 until 5) {
-                udp.send(DatagramPacket(HELLO_BYTES, HELLO_BYTES.size, addr, port))
+            for (attempt in 0 until 6) {
+                // Panda v2 (S3XY Commander / CANserver v2): ehllo + clear + subscribe our Tesla CAN IDs
+                udp.send(DatagramPacket(EHLLO_BYTES, EHLLO_BYTES.size, addr, port))
+                udp.send(DatagramPacket(CLEAR_FILTERS_BYTES, CLEAR_FILTERS_BYTES.size, addr, port))
+                udp.send(DatagramPacket(filterPacket, filterPacket.size, addr, port))
+                if (attempt >= 2) {
+                    // Fallback: also try v1 "hello" + stream-all 0x0C for older Panda servers
+                    udp.send(DatagramPacket(STREAM_ALL_BYTES, STREAM_ALL_BYTES.size, addr, port))
+                    udp.send(DatagramPacket(HELLO_BYTES, HELLO_BYTES.size, addr, port))
+                }
                 try {
                     udp.receive(rxPacket)
                     if (rxPacket.length >= PandaFrameDecoder.RECORD_SIZE) {
@@ -161,18 +223,17 @@ class PandaWifiUdpTransport(
                         break
                     }
                 } catch (_: SocketTimeoutException) {
-                    // Retry hello
+                    // Retry handshake
                 }
             }
 
             if (!handshakeOk) {
                 throw IOException(
-                    "No Panda UDP CAN stream received from $host:$port. " +
-                        "Ensure 'ScanMyTesla support' is ON in S3XY Commander, your phone is on 'S3XY_OBD' Wi-Fi, and any VPN is disabled."
+                    "No Panda UDP response from $host:$port. Check that 'ScanMyTesla support' is ON in S3XY Commander, the car is awake, and any VPN (shield icon) is disabled."
                 )
             }
 
-            // Start continuous RX + 3-second keepalive loops
+            // Start continuous RX + 2.5-second keepalive loops
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             ioScope = scope
 
@@ -194,10 +255,15 @@ class PandaWifiUdpTransport(
             }
 
             keepaliveJob = scope.launch {
+                var tick = 0
                 while (isActive) {
-                    delay(3000L)
+                    delay(2500L)
+                    tick++
                     runCatching {
-                        udp.send(DatagramPacket(HELLO_BYTES, HELLO_BYTES.size, addr, port))
+                        udp.send(DatagramPacket(EHLLO_BYTES, EHLLO_BYTES.size, addr, port))
+                        if (tick % 4 == 0) {
+                            udp.send(DatagramPacket(filterPacket, filterPacket.size, addr, port))
+                        }
                     }
                 }
             }
@@ -255,7 +321,6 @@ class PandaWifiUdpTransport(
                         "NO DATA"
                     }
                 } else {
-                    // Return up to 5 latest CAN IDs as a quick bus preview
                     latestFrames.entries.take(5).joinToString("\r") { (cid, bytes) ->
                         val hexData = bytes.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
                         "%03X %s".format(cid, hexData)
@@ -269,7 +334,7 @@ class PandaWifiUdpTransport(
     }
 
     private fun ingestDatagram(buf: ByteArray, len: Int) {
-        val frames = PandaFrameDecoder.decodeDatagram(buf, len)
+        val frames = PandaFrameDecoder.decodeDatagram(buf, len, includeInternalAck = false)
         for (f in frames) {
             latestFrames[f.canId] = f.data
             totalFramesReceived.incrementAndGet()
@@ -286,10 +351,7 @@ class PandaWifiUdpTransport(
         runCatching { socket?.close() }
         socket = null
         targetAddress = null
-        heldNetworkCallback?.let { cb ->
-            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            runCatching { cm?.unregisterNetworkCallback(cb) }
-        }
+        WifiTcpTransport.releaseWifiNetwork(context, heldNetworkCallback)
         heldNetworkCallback = null
     }
 }

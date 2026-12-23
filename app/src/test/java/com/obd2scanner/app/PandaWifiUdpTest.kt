@@ -58,16 +58,16 @@ class PandaWifiUdpTest {
             data = byteArrayOf(0x00, 0x40, 0x0C, 0, 0, 0, 0, 0) // 78.4%
         )
         val payload = f132 + f292
-        var sawHello = false
+        var sawEhllo = false
 
         val serverThread = thread(start = true) {
             try {
-                val rxBuf = ByteArray(64)
+                val rxBuf = ByteArray(128)
                 val rx = DatagramPacket(rxBuf, rxBuf.size)
                 server.receive(rx)
                 val msg = String(rxBuf, 0, rx.length, Charsets.US_ASCII)
-                if (msg == "hello") {
-                    sawHello = true
+                if (msg == "ehllo" || msg == "hello") {
+                    sawEhllo = (msg == "ehllo")
                     server.send(DatagramPacket(payload, payload.size, rx.address, rx.port))
                 }
             } catch (_: Exception) {
@@ -92,6 +92,7 @@ class PandaWifiUdpTest {
 
         session.disconnect()
         serverThread.join(2000)
-        assertTrue(sawHello)
+        assertTrue(sawEhllo)
+        assertEquals(1 + 3 * 2, PandaFrameDecoder.buildFilterPacket(listOf(0x132, 0x292)).size)
     }
 }
