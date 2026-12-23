@@ -19,7 +19,8 @@ class BluetoothDeviceScanner(
     companion object {
         private val OBD_NAME_KEYWORDS = listOf(
             "obd", "elm", "vgate", "icar", "veepeak", "vlinker",
-            "obdlink", "konnwei", "bafx", "carista", "bluedriver", "sz", "diag"
+            "obdlink", "konnwei", "bafx", "carista", "bluedriver", "sz", "diag",
+            "tesla", "smt", "s3xy", "enhance", "panda", "canserver"
         )
 
         fun isLikelyObdName(name: String?): Boolean {

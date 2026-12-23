@@ -4,21 +4,36 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 
+data class WifiProbeResult(
+    val foundHost: String? = null,
+    val foundPort: Int? = null,
+    val localWifiIp: String? = null,
+    val gatewayIp: String? = null,
+    val message: String
+)
+
 /**
- * Wi-Fi TCP transport for ELM327 Wi-Fi adapters (typically 192.168.0.10:35000).
- * Uses the active Wi-Fi Network's SocketFactory when available so Android routes traffic
- * to the adapter AP even when the adapter Wi-Fi has no internet access and cellular is active.
+ * Wi-Fi TCP transport for ELM327, OBDLink MX Wi-Fi, and ScanMyTesla / CANserver / ESP32 Wi-Fi adapters.
+ *
+ * Uses ConnectivityManager.requestNetwork() with TRANSPORT_WIFI and WITHOUT NET_CAPABILITY_INTERNET,
+ * then explicitly binds the TCP socket via wifiNetwork.bindSocket(socket). This prevents Android 10+
+ * from routing private IPv4 adapter traffic over IPv6 cellular (which causes ENETUNREACH).
  */
 class WifiTcpTransport(
     private val context: Context?,
@@ -29,6 +44,134 @@ class WifiTcpTransport(
     companion object {
         const val DEFAULT_HOST = "192.168.0.10"
         const val DEFAULT_PORT = 35000
+
+        /**
+         * Acquires the active Wi-Fi Network (including no-internet adapter APs).
+         * Caller must unregister the returned callback when done.
+         */
+        suspend fun acquireWifiNetwork(
+            context: Context?,
+            timeoutMs: Long = 2500L
+        ): Pair<Network?, ConnectivityManager.NetworkCallback?> {
+            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return null to null
+
+            val deferred = CompletableDeferred<Network>()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!deferred.isCompleted) deferred.complete(network)
+                }
+            }
+
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+
+            val registered = runCatching {
+                cm.requestNetwork(request, callback)
+                true
+            }.getOrDefault(false)
+
+            if (registered) {
+                val net = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                if (net != null) {
+                    return net to callback
+                }
+                runCatching { cm.unregisterNetworkCallback(callback) }
+            }
+
+            // Fallback: check activeNetwork if it is Wi-Fi
+            val active = cm.activeNetwork
+            if (active != null) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    return active to null
+                }
+            }
+            return null to null
+        }
+
+        /**
+         * Inspects the phone's Wi-Fi network (local IP & gateway) and probes common OBD2 /
+         * ScanMyTesla / OBDLink TCP ports to auto-detect the adapter's IP & port.
+         */
+        suspend fun probeWifiAdapter(context: Context?): WifiProbeResult = withContext(Dispatchers.IO) {
+            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@withContext WifiProbeResult(message = "Connectivity service unavailable")
+
+            val (wifiNetwork, callback) = acquireWifiNetwork(context, timeoutMs = 2500L)
+            try {
+                if (wifiNetwork == null) {
+                    return@withContext WifiProbeResult(
+                        message = "Not connected to a Wi-Fi network. Connect your phone to the adapter's Wi-Fi AP first."
+                    )
+                }
+
+                val linkProps = cm.getLinkProperties(wifiNetwork)
+                val localIp = linkProps?.linkAddresses
+                    ?.map { it.address }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.firstOrNull { !it.isLoopbackAddress }
+                    ?.hostAddress
+
+                val gatewayIp = linkProps?.routes
+                    ?.mapNotNull { it.gateway }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                    ?.hostAddress
+
+                val candidates = LinkedHashSet<Pair<String, Int>>().apply {
+                    if (!gatewayIp.isNullOrBlank()) {
+                        add(gatewayIp to 35000)
+                        add(gatewayIp to 23)
+                        add(gatewayIp to 2000)
+                    }
+                    add("192.168.0.10" to 35000)
+                    add("192.168.0.10" to 23)
+                    add("192.168.4.1" to 35000)
+                    add("192.168.4.1" to 23)
+                    add("192.168.1.1" to 35000)
+                }
+
+                for ((candHost, candPort) in candidates) {
+                    val reachable = runCatching {
+                        val s = Socket()
+                        wifiNetwork.bindSocket(s)
+                        s.connect(InetSocketAddress(InetAddress.getByName(candHost), candPort), 900)
+                        s.close()
+                        true
+                    }.getOrDefault(false)
+
+                    if (reachable) {
+                        return@withContext WifiProbeResult(
+                            foundHost = candHost,
+                            foundPort = candPort,
+                            localWifiIp = localIp,
+                            gatewayIp = gatewayIp,
+                            message = "Found Wi-Fi OBD adapter at $candHost:$candPort (Phone IP: ${localIp ?: "?"})"
+                        )
+                    }
+                }
+
+                WifiProbeResult(
+                    foundHost = gatewayIp,
+                    localWifiIp = localIp,
+                    gatewayIp = gatewayIp,
+                    message = buildString {
+                        append("No OBD2 TCP port responded on Wi-Fi")
+                        if (localIp != null) append(" (Phone: $localIp")
+                        if (gatewayIp != null) append(", Gateway: $gatewayIp")
+                        if (localIp != null) append(")")
+                        append(". Verify the adapter's IP/port or use Bluetooth/BLE if it is a BT adapter.")
+                    }
+                )
+            } finally {
+                if (callback != null) {
+                    runCatching { cm.unregisterNetworkCallback(callback) }
+                }
+            }
+        }
     }
 
     override val type: TransportType = TransportType.WIFI_TCP
@@ -40,15 +183,38 @@ class WifiTcpTransport(
     private var socket: Socket? = null
     private var inputStream: InputStream? = null
     private var outputStream: OutputStream? = null
+    private var heldNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override suspend fun connect() = withContext(Dispatchers.IO) {
         _state.value = ConnectionState.Connecting(displayName)
+        var detectedGateway: String? = null
+        var detectedLocalIp: String? = null
         try {
-            val wifiNetwork = findWifiNetwork()
-            val tcpSocket = wifiNetwork?.socketFactory?.createSocket() ?: Socket()
+            val (wifiNetwork, callback) = acquireWifiNetwork(context, timeoutMs = 3000L)
+            heldNetworkCallback = callback
+
+            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (wifiNetwork != null && cm != null) {
+                val lp = cm.getLinkProperties(wifiNetwork)
+                detectedLocalIp = lp?.linkAddresses
+                    ?.map { it.address }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.firstOrNull { !it.isLoopbackAddress }
+                    ?.hostAddress
+                detectedGateway = lp?.routes
+                    ?.mapNotNull { it.gateway }
+                    ?.filterIsInstance<Inet4Address>()
+                    ?.firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress }
+                    ?.hostAddress
+            }
+
+            val tcpSocket = Socket()
+            if (wifiNetwork != null) {
+                wifiNetwork.bindSocket(tcpSocket)
+            }
             tcpSocket.tcpNoDelay = true
             tcpSocket.soTimeout = 4000
-            tcpSocket.connect(InetSocketAddress(host, port), 5000)
+            tcpSocket.connect(InetSocketAddress(InetAddress.getByName(host), port), 5000)
 
             socket = tcpSocket
             inputStream = tcpSocket.getInputStream()
@@ -56,7 +222,14 @@ class WifiTcpTransport(
             _state.value = ConnectionState.Connected(displayName, type)
         } catch (e: Exception) {
             closeQuietly()
-            val msg = "Wi-Fi connection to $host:$port failed: ${e.message ?: "Unreachable"}"
+            val hint = buildString {
+                if (detectedGateway != null && detectedGateway != host) {
+                    append(" (Your Wi-Fi gateway is $detectedGateway, phone IP is ${detectedLocalIp ?: "?"} — try $detectedGateway or tap Auto-Detect)")
+                } else if (detectedLocalIp == null) {
+                    append(" (Make sure your phone is connected to the adapter's Wi-Fi AP)")
+                }
+            }
+            val msg = "Wi-Fi connection to $host:$port failed: ${e.message ?: "Unreachable"}$hint"
             _state.value = ConnectionState.Error(msg)
             throw IOException(msg, e)
         }
@@ -108,19 +281,15 @@ class WifiTcpTransport(
         sb.toString()
     }
 
-    private fun findWifiNetwork(): Network? {
-        val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return null
-        return cm.allNetworks.firstOrNull { network ->
-            val caps = cm.getNetworkCapabilities(network)
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-        }
-    }
-
     private fun closeQuietly() {
         runCatching { inputStream?.close() }
         runCatching { outputStream?.close() }
         runCatching { socket?.close() }
+        heldNetworkCallback?.let { cb ->
+            val cm = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            runCatching { cm?.unregisterNetworkCallback(cb) }
+        }
+        heldNetworkCallback = null
         inputStream = null
         outputStream = null
         socket = null

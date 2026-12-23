@@ -74,6 +74,7 @@ fun ConnectScreen(
     onWifiHostChange: (String) -> Unit,
     onWifiPortChange: (String) -> Unit,
     onConnectWifi: () -> Unit,
+    onProbeWifi: () -> Unit,
     onConnectSimulator: () -> Unit,
     onResetSimFaults: () -> Unit,
     onDisconnect: () -> Unit,
@@ -161,8 +162,11 @@ fun ConnectScreen(
                         TransportType.WIFI_TCP -> WifiConnectPanel(
                             host = uiState.wifiHost,
                             port = uiState.wifiPort,
+                            isProbing = uiState.isProbingWifi,
+                            probeInfo = uiState.wifiProbeInfo,
                             onHostChange = onWifiHostChange,
                             onPortChange = onWifiPortChange,
+                            onProbe = onProbeWifi,
                             onConnect = onConnectWifi
                         )
 
@@ -554,12 +558,15 @@ private fun DeviceRow(device: DiscoveredDevice, onConnect: () -> Unit) {
 private fun WifiConnectPanel(
     host: String,
     port: String,
+    isProbing: Boolean,
+    probeInfo: String?,
     onHostChange: (String) -> Unit,
     onPortChange: (String) -> Unit,
+    onProbe: () -> Unit,
     onConnect: () -> Unit
 ) {
     Text(
-        text = "Connect your phone to the adapter's Wi-Fi network (e.g., WiFi_OBDII), then connect below.",
+        text = "Connect your phone to the adapter's Wi-Fi AP (e.g., WiFi_OBDII, ScanMyTesla, or CANserver), then tap Auto-Detect or Connect.",
         style = MaterialTheme.typography.bodySmall,
         color = ObdColors.TextSecondary
     )
@@ -585,26 +592,71 @@ private fun WifiConnectPanel(
         )
     }
     Spacer(Modifier.height(8.dp))
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
         FilterChip(
             selected = host == "192.168.0.10" && port == "35000",
             onClick = { onHostChange("192.168.0.10"); onPortChange("35000") },
-            label = { Text("ELM327 (192.168.0.10:35000)") }
+            label = { Text("ELM327 / OBDLink (:35000)") }
+        )
+        FilterChip(
+            selected = host == "192.168.4.1" && port == "35000",
+            onClick = { onHostChange("192.168.4.1"); onPortChange("35000") },
+            label = { Text("ScanMyTesla (192.168.4.1:35000)") }
+        )
+        FilterChip(
+            selected = host == "192.168.4.1" && port == "23",
+            onClick = { onHostChange("192.168.4.1"); onPortChange("23") },
+            label = { Text("CANserver (192.168.4.1:23)") }
         )
         FilterChip(
             selected = host == "192.168.0.10" && port == "23",
             onClick = { onHostChange("192.168.0.10"); onPortChange("23") },
-            label = { Text("OBDLink (:23)") }
+            label = { Text("Telnet (192.168.0.10:23)") }
+        )
+    }
+    if (!probeInfo.isNullOrBlank()) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = probeInfo,
+            style = MaterialTheme.typography.labelSmall,
+            color = ObdColors.Secondary
         )
     }
     Spacer(Modifier.height(10.dp))
-    Button(
-        onClick = onConnect,
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(8.dp))
-        Text("Connect via Wi-Fi TCP")
+        OutlinedButton(
+            onClick = onProbe,
+            enabled = !isProbing,
+            modifier = Modifier.weight(1f)
+        ) {
+            if (isProbing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = ObdColors.Primary
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("Probing...")
+            } else {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Auto-Detect")
+            }
+        }
+        Button(
+            onClick = onConnect,
+            modifier = Modifier.weight(1.3f)
+        ) {
+            Icon(Icons.Default.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Connect Wi-Fi")
+        }
     }
 }
 

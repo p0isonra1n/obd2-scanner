@@ -244,6 +244,7 @@ fun ObdScannerApp(vm: ScannerViewModel = viewModel()) {
                         onWifiHostChange = vm::updateWifiHost,
                         onWifiPortChange = vm::updateWifiPort,
                         onConnectWifi = vm::connectWifi,
+                        onProbeWifi = vm::probeWifiAdapter,
                         onConnectSimulator = vm::connectSimulator,
                         onResetSimFaults = vm::resetSimulatedFaults,
                         onDisconnect = vm::disconnect,

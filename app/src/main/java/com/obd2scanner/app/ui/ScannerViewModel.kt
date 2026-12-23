@@ -44,6 +44,8 @@ data class ScannerUiState(
     val selectedTransportTab: TransportType = TransportType.BLUETOOTH_CLASSIC,
     val wifiHost: String = WifiTcpTransport.DEFAULT_HOST,
     val wifiPort: String = WifiTcpTransport.DEFAULT_PORT.toString(),
+    val isProbingWifi: Boolean = false,
+    val wifiProbeInfo: String? = null,
     val protocols: List<DiagnosticProtocol> = emptyList(),
     val activeProtocol: DiagnosticProtocol,
     val activeEcu: EcuModule,
@@ -147,10 +149,25 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val host = _uiState.value.wifiHost.trim()
         val port = _uiState.value.wifiPort.toIntOrNull() ?: WifiTcpTransport.DEFAULT_PORT
         if (host.isBlank()) {
-            showBanner("Enter a valid Wi-Fi adapter IP address (e.g. 192.168.0.10)", isError = true)
+            showBanner("Enter a valid Wi-Fi adapter IP address (e.g. 192.168.0.10 or 192.168.4.1)", isError = true)
             return
         }
         connectWithTransport(WifiTcpTransport(getApplication(), host, port))
+    }
+
+    fun probeWifiAdapter() {
+        if (_uiState.value.isProbingWifi) return
+        _uiState.value = _uiState.value.copy(isProbingWifi = true, wifiProbeInfo = "Scanning Wi-Fi gateway & OBD2 ports...")
+        viewModelScope.launch {
+            val result = WifiTcpTransport.probeWifiAdapter(getApplication())
+            _uiState.value = _uiState.value.copy(
+                isProbingWifi = false,
+                wifiProbeInfo = result.message,
+                wifiHost = result.foundHost ?: _uiState.value.wifiHost,
+                wifiPort = result.foundPort?.toString() ?: _uiState.value.wifiPort
+            )
+            showBanner(result.message, isError = result.foundPort == null)
+        }
     }
 
     fun connectSimulator() {
