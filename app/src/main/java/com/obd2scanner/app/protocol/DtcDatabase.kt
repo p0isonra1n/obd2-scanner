@@ -139,12 +139,28 @@ object DtcDatabase {
         "U0073" to "Control Module Communication Bus A Off",
         "U0100" to "Lost Communication with ECM / PCM",
         "U0101" to "Lost Communication with TCM",
+        "U0110" to "Lost Communication with Drive Motor Control Module (DI)",
+        "U0111" to "Lost Communication with Battery Energy Control Module (BMS)",
         "U0121" to "Lost Communication with ABS / ESP Control Module",
         "U0131" to "Lost Communication with Power Steering Control Module (EPS)",
         "U0140" to "Lost Communication with Body Control Module (BCM)",
         "U0151" to "Lost Communication with Restraints Control Module (SRS)",
         "U0155" to "Lost Communication with Instrument Panel Cluster (IPC)",
-        "U1100" to "Suzuki CAN: Lost Communication Between ECM and BCM"
+        "U0293" to "Lost Communication with Hybrid/EV Powertrain Control Module",
+        "U1100" to "Suzuki CAN: Lost Communication Between ECM and BCM",
+
+        // Tesla / EV High-Voltage Battery, Inverter, Thermal & Charger Codes
+        "P0A0D" to "EV/Tesla: High Voltage System Interlock Circuit High (HVIL)",
+        "P0A1F" to "EV/Tesla BMS: Battery Energy Control Module Internal Fault",
+        "P0A7F" to "EV/Tesla BMS: Hybrid/EV Battery Pack Deterioration (BMS_a066)",
+        "P0A80" to "EV/Tesla BMS: High Voltage Battery Pack Imbalance / Replace Pack",
+        "P0A94" to "EV/Tesla PCS: DC/DC Converter Performance / LV Support Fault",
+        "P0AA6" to "EV/Tesla BMS: High Voltage System Isolation Fault (BMS_f035)",
+        "P0C73" to "EV/Tesla Thermal: Motor Electronics Coolant Pump A Control Performance",
+        "P0D58" to "EV/Tesla PCS: On-Board Charger AC Input Voltage / Pilot Fault",
+        "P1A10" to "Tesla Drive Inverter: Inverter Over-Temperature / Power Limit (DI_a138)",
+        "P1A22" to "Tesla Thermal: Heat Pump / Octovalve Actuator Position Fault (VCFRONT_a192)",
+        "P1B00" to "Tesla BMS: Cell Brick Voltage Sense Imbalance Warning (BMS_a079)"
     )
 
     fun lookup(code: String): String {

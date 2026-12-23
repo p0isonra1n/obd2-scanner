@@ -130,7 +130,9 @@ class ProtocolRegistry {
         StandardObd2Protocol(),
         SuzukiCanProtocol(),
         SuzukiKLineProtocol(useSlowFiveBaudInit = false),
-        SuzukiKLineProtocol(useSlowFiveBaudInit = true)
+        SuzukiKLineProtocol(useSlowFiveBaudInit = true),
+        TeslaCanProtocol(),
+        TeslaBroadcastProtocol()
     )
 
     val protocols: List<DiagnosticProtocol> get() = _protocols.toList()

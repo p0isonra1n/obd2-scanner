@@ -20,7 +20,7 @@ class SimulatedElm327Transport(
 ) : ObdTransport {
 
     override val type: TransportType = TransportType.SIMULATOR
-    override val displayName: String = "ELM327 Simulator (Suzuki Swift Sport)"
+    override val displayName: String = "ELM327 Simulator (OBD2 / Suzuki / Tesla)"
 
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     override val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -57,6 +57,15 @@ class SimulatedElm327Transport(
         "58" to mutableListOf()                     // SRS clean
     )
 
+    // Tesla CAN UDS DTCs (3-byte DTC + 1-byte status)
+    private val teslaCanDtcs = mutableMapOf(
+        "732" to mutableListOf("1B000004", "0A7F0009"),             // P1B00 (pending), P0A7F (BMS_a066)
+        "733" to mutableListOf("1A100009"),                         // P1A10 (DI_a138)
+        "734" to mutableListOf("1A220004"),                         // P1A22 (Octovalve)
+        "752" to mutableListOf(),                                   // PCS clean
+        "736" to mutableListOf("C1110004")                          // U0111 (pending)
+    )
+
     override suspend fun connect() {
         _state.value = ConnectionState.Connecting(displayName)
         if (simulatedLatencyMs > 0) delay(simulatedLatencyMs * 4)
@@ -80,6 +89,11 @@ class SimulatedElm327Transport(
         suzukiKLineDtcs["18"] = mutableListOf("0705E0")
         suzukiKLineDtcs["28"] = mutableListOf("5025E0")
         suzukiKLineDtcs["40"] = mutableListOf("9614E0")
+        teslaCanDtcs["732"] = mutableListOf("1B000004", "0A7F0009")
+        teslaCanDtcs["733"] = mutableListOf("1A100009")
+        teslaCanDtcs["734"] = mutableListOf("1A220004")
+        teslaCanDtcs["752"] = mutableListOf()
+        teslaCanDtcs["736"] = mutableListOf("C1110004")
     }
 
     override suspend fun sendRaw(command: String, timeoutMs: Long): String {
@@ -140,6 +154,7 @@ class SimulatedElm327Transport(
             rxFilter = cmd.removePrefix("ATCRA")
             "OK"
         }
+        cmd == "ATMA" -> handleTeslaCanBroadcast(elapsedSec())
         cmd.startsWith("ATST") || cmd.startsWith("ATWM") || cmd.startsWith("ATIIA") ||
             cmd.startsWith("ATFCSH") || cmd.startsWith("ATFCSD") || cmd.startsWith("ATFCSM") ||
             cmd.startsWith("ATSW") || cmd.startsWith("ATKW") -> "OK"
@@ -151,6 +166,11 @@ class SimulatedElm327Transport(
         val isKLine = protocolCode == "5" || protocolCode == "4" || protocolCode == "3" || txHeader.length == 6
         if (isKLine) {
             return handleSuzukiKLineCommand(cmd, t)
+        }
+        // Check if directed to a Tesla UDS ECU
+        if (txHeader in setOf("732", "733", "734", "752", "736")) {
+            val teslaResp = handleTeslaUdsCommand(cmd, t)
+            if (teslaResp != null) return teslaResp
         }
         // Check if directed to a specific Suzuki CAN ECU
         if (txHeader in setOf("7E0", "7E1", "7D0", "760", "750", "740", "742")) {
@@ -387,6 +407,157 @@ class SimulatedElm327Transport(
             "58" -> when (cmd) { // K-Line SRS
                 "2101" -> formatHex("61 01 00 16 17") // lamp off, 2.2 ohm, 2.3 ohm
                 else -> "NO DATA"
+            }
+            else -> "NO DATA"
+        }
+    }
+
+    private fun handleTeslaUdsCommand(cmd: String, t: Double): String? {
+        if (cmd.startsWith("1902")) {
+            val dtcs = teslaCanDtcs[txHeader].orEmpty()
+            if (dtcs.isEmpty()) return formatHex("59 02 FF")
+            val payloadBytes = mutableListOf("59", "02", "FF")
+            dtcs.forEach { entry ->
+                payloadBytes.add(entry.substring(0, 2))
+                payloadBytes.add(entry.substring(2, 4))
+                payloadBytes.add(entry.substring(4, 6))
+                payloadBytes.add(entry.substring(6, 8))
+            }
+            return formatMultiFrameIfNeeded(payloadBytes)
+        }
+        if (cmd.startsWith("14")) {
+            teslaCanDtcs[txHeader]?.clear()
+            return formatHex("54")
+        }
+        if (cmd == "3E00" || cmd == "3E") return formatHex("7E 00")
+
+        val hvVolts = 368.4 + 4.2 * sin(t * 0.4)
+        val hvAmps = 48.0 + 36.0 * sin(t * 0.7) // positive discharge, negative regen
+        val powerKw = (hvVolts * hvAmps) / 1000.0
+        val soc = (78.4 - 0.02 * (t % 60)).coerceIn(5.0, 100.0)
+
+        return when (txHeader) {
+            "732" -> when (cmd) { // BMS
+                "222001" -> {
+                    val vRaw = (hvVolts * 100).toInt()
+                    formatHex("62 20 01 %02X %02X".format((vRaw shr 8) and 0xFF, vRaw and 0xFF))
+                }
+                "222002" -> {
+                    val aRaw = (hvAmps * 10).toInt() and 0xFFFF
+                    formatHex("62 20 02 %02X %02X".format((aRaw shr 8) and 0xFF, aRaw and 0xFF))
+                }
+                "222003" -> {
+                    val sRaw = (soc * 10).toInt()
+                    formatHex("62 20 03 %02X %02X".format((sRaw shr 8) and 0xFF, sRaw and 0xFF))
+                }
+                "222004" -> {
+                    val pRaw = (powerKw * 10).toInt() and 0xFFFF
+                    formatHex("62 20 04 %02X %02X".format((pRaw shr 8) and 0xFF, pRaw and 0xFF))
+                }
+                "222005" -> { // Cell Min 3.812V -> 3812 mV
+                    val mv = (3812 + (8 * sin(t * 0.5)).toInt())
+                    formatHex("62 20 05 %02X %02X".format((mv shr 8) and 0xFF, mv and 0xFF))
+                }
+                "222006" -> { // Cell Max 3.822V -> 3822 mV
+                    val mv = (3822 + (8 * sin(t * 0.5)).toInt())
+                    formatHex("62 20 06 %02X %02X".format((mv shr 8) and 0xFF, mv and 0xFF))
+                }
+                "222007" -> formatHex("62 20 07 00 0A") // 10 mV delta
+                "222008" -> formatHex("62 20 08 %02X".format((29 + 2 * sin(t * 0.2) + 40).toInt()))
+                "222009" -> formatHex("62 20 09 %02X %02X".format((752 shr 8) and 0xFF, 752 and 0xFF)) // 75.2 kWh
+                "22200A" -> formatHex("62 20 0A %02X %02X".format((589 shr 8) and 0xFF, 589 and 0xFF)) // 58.9 kWh
+                else -> "NO DATA"
+            }
+            "733" -> when (cmd) { // Drive Inverter
+                "222101" -> {
+                    val kw = (powerKw * 0.92 * 10).toInt() and 0xFFFF
+                    formatHex("62 21 01 %02X %02X".format((kw shr 8) and 0xFF, kw and 0xFF))
+                }
+                "222102" -> {
+                    val nm = (115 + 75 * sin(t * 0.7)).toInt() and 0xFFFF
+                    formatHex("62 21 02 %02X %02X".format((nm shr 8) and 0xFF, nm and 0xFF))
+                }
+                "222103" -> formatHex("62 21 03 %02X".format((44 + 4 * sin(t * 0.3) + 40).toInt()))
+                "222104" -> formatHex("62 21 04 %02X".format((62 + 6 * sin(t * 0.3) + 40).toInt()))
+                "222105" -> formatHex("62 21 05 %02X".format((68 + 22 * sin(t * 0.5)).toInt().coerceIn(0, 140)))
+                "222106" -> formatHex("62 21 06 %02X".format(130)) // 65.0 kW regen limit
+                else -> "NO DATA"
+            }
+            "734" -> when (cmd) { // Thermal / Heat Pump
+                "222201" -> formatHex("62 22 01 %02X".format((26 + 40)))
+                "222202" -> formatHex("62 22 02 %02X".format((38 + 40)))
+                "222203" -> formatHex("62 22 03 %02X".format((21 + 40)))
+                "222204" -> {
+                    val watts = (850 + 300 * sin(t * 0.4)).toInt()
+                    formatHex("62 22 04 %02X %02X".format((watts shr 8) and 0xFF, watts and 0xFF))
+                }
+                else -> "NO DATA"
+            }
+            "752" -> when (cmd) { // PCS / Charger
+                "222301" -> { // 15.65V Li-Ion LV aux battery
+                    val lv = 1565
+                    formatHex("62 23 01 %02X %02X".format((lv shr 8) and 0xFF, lv and 0xFF))
+                }
+                "222302" -> formatHex("62 23 02 00 F0") // 240V AC
+                "222303" -> formatHex("62 23 03 40")    // 32.0A AC
+                "222304" -> formatHex("62 23 04 00 4C") // 7.6 kW
+                else -> "NO DATA"
+            }
+            "736" -> when (cmd) { // Gateway / VCFRONT
+                "222401" -> { // 42,850 km
+                    val odo = 42850
+                    formatHex("62 24 01 %02X %02X %02X".format((odo shr 16) and 0xFF, (odo shr 8) and 0xFF, odo and 0xFF))
+                }
+                "222402" -> formatHex("62 24 02 01") // HV Contactors CLOSED
+                else -> "NO DATA"
+            }
+            else -> null
+        }
+    }
+
+    private fun handleTeslaCanBroadcast(t: Double): String {
+        val hvVoltsRaw = ((368.4 + 4.0 * sin(t * 0.4)) * 100).toInt()
+        val hvAmpsRaw = ((45.0 + 30.0 * sin(t * 0.7)) * 10).toInt() and 0xFFFF
+        val filter = rxFilter.uppercase()
+        return when (filter) {
+            "132" -> {
+                val b0 = hvVoltsRaw and 0xFF
+                val b1 = (hvVoltsRaw shr 8) and 0xFF
+                val b2 = hvAmpsRaw and 0xFF
+                val b3 = (hvAmpsRaw shr 8) and 0xFF
+                formatHex("132 %02X %02X %02X %02X 00 00 00 00".format(b0, b1, b2, b3))
+            }
+            "292" -> { // UI SOC 78.4% -> raw10 = 784 = 0x310; bits 10..19
+                val raw10 = 784
+                val b1 = (raw10 and 0x3F) shl 2
+                val b2 = (raw10 shr 6) and 0x0F
+                formatHex("292 00 %02X %02X 00 00 00 00 00".format(b1, b2))
+            }
+            "352" -> { // Full 75.2 kWh (752 = 0x2F0) in bits 0..10, Rem 58.9 kWh (589 = 0x24D) in bits 11..21
+                val full = 752
+                val rem = 589
+                val b0 = full and 0xFF
+                val b1 = ((full shr 8) and 0x07) or ((rem and 0x1F) shl 3)
+                val b2 = (rem shr 5) and 0x3F
+                formatHex("352 %02X %02X %02X 00 00 00 00 00".format(b0, b1, b2))
+            }
+            "332" -> { // Cell Min 3812 mV (0x0EE4) in bytes 2..3 LE, Max 3822 mV (0x0EEE) in bytes 4..5 LE
+                formatHex("332 00 00 E4 0E EE 0E 00 00")
+            }
+            "257" -> { // Speed ~72 km/h -> raw12 = (72 + 40) / 0.08 = 1400 = 0x578
+                val raw12 = 1400
+                val b1 = (raw12 and 0x0F) shl 4
+                val b2 = (raw12 shr 4) and 0xFF
+                formatHex("257 00 %02X %02X 00 00 00 00 00".format(b1, b2))
+            }
+            "266" -> { // Rear Inverter 24.5 kW -> raw11 = 49 = 0x031
+                formatHex("266 31 00 00 00 00 00 00 00")
+            }
+            "2E5" -> { // Front Inverter 8.5 kW -> raw11 = 17 = 0x011
+                formatHex("2E5 11 00 00 00 00 00 00 00")
+            }
+            "3B6" -> { // Odometer 42,850.5 km -> 42850500 = 0x028DD8C4 LE
+                formatHex("3B6 C4 D8 8D 02 00 00 00 00")
             }
             else -> "NO DATA"
         }

@@ -42,10 +42,12 @@ By default, if no keystore secrets are configured, the workflow signs the APK wi
   - Configurable PID picker and quick ECU switcher.
   - Batched command polling (`readBatchPids`) for high refresh rates on K-Line Mode `21` data blocks.
 
-- **Special Protocol Engine (Suzuki & Custom OEM Protocols)**
+- **Special Protocol Engine (Suzuki, Tesla & Custom OEM Protocols)**
   - **Standard OBD2 (`ATSP0`)**: SAE J1979 auto-detect.
   - **Suzuki CAN (`ATSP6`, ISO 15765-4 11-bit 500 kbps)**: ECM (`7E0/7E8`), TCM (`7E1/7E9`), ABS/ESP (`7D0/7D8`), BCM (`750/758`), SRS (`740/748`), EPS (`742/74A`) with UDS `19 02 FF` / `14 FF FF FF` and Mode `21/22` PIDs.
   - **Suzuki K-Line / SDL (`ATSP5` Fast Init & `ATSP4` 5-Baud Init, ISO 14230-4 KWP2000)**: Physical headers `81 <ADDR> F1`, TesterPresent wakeup (`ATWM`), Mode `21 01`/`21 02` blocks, and KWP2000 `18 00 FF 00` / `14 FF 00` for ECM (`12`), TCM (`18`), ABS (`28`), BCM (`40`), SRS (`58`).
+  - **Tesla UDS (`ATSP6`, Model 3 / Y / S / X)**: Multi-ECU UDS (`BMS 732/73A`, `Drive Inverter 733/73B`, `Thermal/Heat Pump 734/73C`, `PCS/Charger 752/75A`, `Gateway/VCFRONT 736/73E`) with HV battery telemetry, cell min/max/imbalance, inverter/thermal data, and UDS DTC read/clear.
+  - **Tesla CAN Bus Broadcast (Scan My Tesla mode)**: Passive 500 kbps CAN frame monitoring (`ATCAF0`, `ATH1`, `ATCRA`, `ATMA`) for `0x132` (HV Volt/Amps/Power), `0x292` (UI SOC), `0x352` (Full/Remaining kWh), `0x332` (Cell Min/Max), `0x257` (Speed), `0x266`/`0x2E5` (Rear/Front Inverter kW), and `0x3B6` (Odometer).
   - **Custom Protocol Builder & Raw AT/Hex Terminal**: Add new special protocols in-app or inspect/send raw ELM327 commands.
 
 ## Build & Install Locally
